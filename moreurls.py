@@ -51,18 +51,16 @@ class ScriptRunner:
         module_name = script_name.rsplit('.', 1)[0]
         
         try:
-            first_line = True
+            # FIX: show the running banner once before reading lines, so the
+            # first real output line is never silently dropped.
+            if self.output_mode and not hasattr(self, 'cli_mode'):
+                logger.info(f"{colors['cyan']}[+] Running {module_name} scan on [{domain}]{colors['reset']}")
+
             for line in iter(process.stdout.readline, ''):
                 if not line:
                     break
-                    
-                if first_line:
-                    # Always show the running message regardless of silent mode
-                    if self.output_mode and not hasattr(self, 'cli_mode'):
-                        logger.info(f"{colors['cyan']}[+] Running {module_name} scan on [{domain}]{colors['reset']}")
-                    first_line = False
-                elif not silent and not hasattr(self, 'cli_mode'):
-                    # Only show detailed output if not in silent mode
+                if not silent and not hasattr(self, 'cli_mode'):
+                    # Show every output line when not in silent mode
                     logger.info(f"{colors['green']}[{module_name}]{colors['reset']} "
                         f"{colors['white']}{line.strip()}{colors['reset']}")
         except Exception as e:
@@ -132,9 +130,10 @@ class ScriptRunner:
                     pass
                 exit_code = -1
             
-            # Join threads with timeout to avoid hanging
-            stdout_thread.join(1)
-            stderr_thread.join(1)
+            # FIX: join with 5 s instead of 1 s so long-running tools (katana,
+            # crawlergo) fully flush their stdout/stderr before we move on.
+            stdout_thread.join(5)
+            stderr_thread.join(5)
             
             with self.lock:
                 if process in self.running_processes:
@@ -160,10 +159,9 @@ class ScriptRunner:
                         with open(file_path, 'r', encoding='utf-8', errors='replace') as f:
                             for line in f:
                                 line = line.strip()
-                                # Skip lines that look like log output
-                                if line.startswith('[') and ']' in line:
-                                    continue
-                                    
+                                # FIX: removed the blanket '[...]' line filter that
+                                # was discarding all gospider output.  URL-pattern
+                                # matching below is sufficient to extract only URLs.
                                 matches = url_pattern.findall(line)
                                 for match in matches:
                                     url = match.strip().rstrip('\\')
@@ -185,14 +183,28 @@ class ScriptRunner:
                 output_path = Path(output_file)
                 output_path.parent.mkdir(parents=True, exist_ok=True)
                 
-                with open(output_file, 'a', encoding='utf-8') as f:
-                    for url in sorted(unique_lines):
-                        f.write(url + '\n')
-                    f.flush()
-                    os.fsync(f.fileno())
+                # FIX: deduplicate against already-written content so that
+                # running multiple domains in list mode does not produce
+                # duplicate URLs in the output file.
+                existing = set()
+                if output_path.exists():
+                    try:
+                        with open(output_file, 'r', encoding='utf-8') as ef:
+                            for el in ef:
+                                existing.add(el.strip())
+                    except Exception:
+                        pass
+                new_urls = unique_lines - existing
 
-                if not cli_mode and not hasattr(self, 'silent_mode') and unique_lines:
-                    logger.info(f"[+] Added {len(unique_lines)} unique URLs to {output_file}")
+                if new_urls:
+                    with open(output_file, 'a', encoding='utf-8') as f:
+                        for url in sorted(new_urls):
+                            f.write(url + '\n')
+                        f.flush()
+                        os.fsync(f.fileno())
+
+                if not cli_mode and not hasattr(self, 'silent_mode') and new_urls:
+                    logger.info(f"[+] Added {len(new_urls)} unique URLs to {output_file}")
 
         except Exception as e:
             if not hasattr(self, 'cli_mode'):
@@ -375,7 +387,9 @@ def main():
                     
                     start_time = time.time()
                     with ThreadPoolExecutor(max_workers=args.threads) as executor:
-                        futures = []
+                        # FIX: build a future→domain mapping so as_completed can
+                        # correctly associate each completed future with its domain.
+                        future_to_domain = {}
                         for domain in domains:
                             future = executor.submit(
                                 process_domain,
@@ -388,12 +402,13 @@ def main():
                                 args.cli,
                                 temp_dir
                             )
-                            futures.append((future, domain))
+                            future_to_domain[future] = domain
                         
                         # Use as_completed to track progress
-                        total = len(futures)
+                        total = len(future_to_domain)
                         completed = 0
-                        for future, domain in as_completed([f[0] for f in futures]):
+                        for future in as_completed(future_to_domain):
+                            domain = future_to_domain[future]
                             completed += 1
                             if not args.silent and not args.cli:
                                 logger.info(f"Progress: {completed}/{total} domains processed")
